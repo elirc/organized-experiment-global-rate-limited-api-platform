@@ -1,0 +1,246 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  PLATFORM_ADMIN
+  OPERATIONS_ENGINEER
+  ANALYST
+}
+
+enum GatewayClientStatus {
+  ACTIVE
+  SUSPENDED
+  REVOKED
+}
+
+enum GatewayRouteStatus {
+  DRAFT
+  ACTIVE
+  PAUSED
+  DEGRADED
+}
+
+enum HttpMethod {
+  GET
+  POST
+  PUT
+  PATCH
+  DELETE
+}
+
+enum RateLimitAlgorithm {
+  TOKEN_BUCKET
+  SLIDING_WINDOW
+}
+
+enum RateLimitScope {
+  CLIENT
+  END_USER
+}
+
+enum RequestOutcome {
+  SUCCESS
+  REJECTED
+  UPSTREAM_ERROR
+  SHORT_CIRCUITED
+  RATE_LIMITED
+  VALIDATION_FAILED
+  UNAUTHORIZED
+}
+
+enum CircuitState {
+  CLOSED
+  OPEN
+  HALF_OPEN
+}
+
+enum HealthStatus {
+  HEALTHY
+  DEGRADED
+  UNHEALTHY
+}
+
+model User {
+  id             String              @id @default(cuid())
+  email          String              @unique
+  name           String
+  passwordHash   String
+  role           UserRole
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+  memberships    ServiceMembership[]
+}
+
+model ServiceMembership {
+  id         String          @id @default(cuid())
+  userId     String
+  serviceId  String
+  createdAt  DateTime        @default(now())
+  user       User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  service    UpstreamService @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, serviceId])
+}
+
+model UpstreamService {
+  id                    String                @id @default(cuid())
+  name                  String                @unique
+  slug                  String                @unique
+  description           String
+  basePath              String
+  healthStatus          HealthStatus          @default(HEALTHY)
+  loadBalancingStrategy String                @default("ROUND_ROBIN")
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+  nodes                 UpstreamNode[]
+  routes                GatewayRoute[]
+  memberships           ServiceMembership[]
+}
+
+model UpstreamNode {
+  id                   String          @id @default(cuid())
+  serviceId            String
+  label                String
+  baseUrl              String
+  weight               Int             @default(1)
+  isActive             Boolean         @default(true)
+  timeoutMs            Int             @default(3000)
+  consecutiveFailures  Int             @default(0)
+  lastFailureAt        DateTime?
+  createdAt            DateTime        @default(now())
+  updatedAt            DateTime        @updatedAt
+  service              UpstreamService @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+
+  @@index([serviceId, isActive])
+}
+
+model GatewayRoute {
+  id                         String               @id @default(cuid())
+  serviceId                  String
+  name                       String
+  routeKey                   String               @unique
+  pathTemplate               String
+  method                     HttpMethod
+  status                     GatewayRouteStatus   @default(DRAFT)
+  requiresAuth               Boolean              @default(true)
+  allowedScopes              String[]
+  requestSchema              Json
+  cacheTtlSeconds            Int?
+  cacheMethods               String[]
+  circuitFailureThreshold    Int                  @default(5)
+  circuitRecoveryWindowSec   Int                  @default(30)
+  createdAt                  DateTime             @default(now())
+  updatedAt                  DateTime             @updatedAt
+  service                    UpstreamService      @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  policies                   RateLimitPolicy[]
+  clients                    GatewayClientRoute[]
+  circuitBreaker             CircuitBreakerState?
+  requestLogs                GatewayRequestLog[]
+
+  @@unique([serviceId, name])
+  @@index([serviceId, status])
+}
+
+model RateLimitPolicy {
+  id                String              @id @default(cuid())
+  routeId           String
+  name              String
+  algorithm         RateLimitAlgorithm
+  scope             RateLimitScope
+  maxRequests       Int
+  windowSeconds     Int
+  refillRatePerSec  Float?
+  burstCapacity     Int?
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+  route             GatewayRoute        @relation(fields: [routeId], references: [id], onDelete: Cascade)
+  counters          RateLimitCounter[]
+
+  @@unique([routeId, name])
+}
+
+model RateLimitCounter {
+  id                  String          @id @default(cuid())
+  policyId            String
+  subjectKey          String
+  currentWindowStart  DateTime
+  currentCount        Int             @default(0)
+  previousWindowStart DateTime?
+  previousCount       Int             @default(0)
+  tokenCount          Float?
+  lastRefillAt        DateTime?
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+  policy              RateLimitPolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
+
+  @@unique([policyId, subjectKey])
+}
+
+model GatewayClient {
+  id               String               @id @default(cuid())
+  name             String
+  clientKey        String               @unique
+  apiKeyHash       String
+  status           GatewayClientStatus  @default(ACTIVE)
+  ownerUserId      String
+  allowedScopes    String[]
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+  owner            User                 @relation(fields: [ownerUserId], references: [id], onDelete: Restrict)
+  routes           GatewayClientRoute[]
+  requestLogs      GatewayRequestLog[]
+
+  @@index([ownerUserId, status])
+}
+
+model GatewayClientRoute {
+  id         String        @id @default(cuid())
+  clientId   String
+  routeId    String
+  createdAt  DateTime      @default(now())
+  client     GatewayClient @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  route      GatewayRoute  @relation(fields: [routeId], references: [id], onDelete: Cascade)
+
+  @@unique([clientId, routeId])
+}
+
+model CircuitBreakerState {
+  id                String        @id @default(cuid())
+  routeId           String        @unique
+  state             CircuitState  @default(CLOSED)
+  failureCount      Int           @default(0)
+  lastFailureAt     DateTime?
+  nextRetryAt       DateTime?
+  halfOpenProbeUsed Boolean       @default(false)
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+  route             GatewayRoute  @relation(fields: [routeId], references: [id], onDelete: Cascade)
+}
+
+model GatewayRequestLog {
+  id               String         @id @default(cuid())
+  routeId          String
+  clientId         String?
+  endUserKey       String?
+  method           HttpMethod
+  path             String
+  upstreamUrl      String?
+  statusCode       Int
+  latencyMs        Int
+  outcome          RequestOutcome
+  cacheHit         Boolean        @default(false)
+  requestSizeBytes Int            @default(0)
+  responseSizeBytes Int           @default(0)
+  createdAt        DateTime       @default(now())
+  route            GatewayRoute   @relation(fields: [routeId], references: [id], onDelete: Cascade)
+  client           GatewayClient? @relation(fields: [clientId], references: [id], onDelete: SetNull)
+
+  @@index([routeId, createdAt])
+  @@index([clientId, createdAt])
+}
