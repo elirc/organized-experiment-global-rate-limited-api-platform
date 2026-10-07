@@ -148,3 +148,29 @@ For the 2–3 most important files in the slice: what a reviewer should verify a
 - `src/services/admin/gateway-route-service.test.ts`: Verify the invalid transition rejection proves the service layer owns the lifecycle rules.
 - `docs/learning/flow-traces.md`: Verify the traces name real files and functions that exist in the repo.
 One thing a junior reviewer would approve without questioning that a stronger reviewer would flag: Docs that describe an architecture the code does not actually implement.
+
+## Post-build review addendum
+
+The Slice 5 warning above turned out to apply to this repo's own docs. A later line-by-line review checked the journal's claims against the code. This section records what held and what did not. It does not rewrite the history above.
+
+### Claims that held
+- **Restricted scope is never `null`.** `buildAdminAccessScope()` returns `null` only for `PLATFORM_ADMIN` (`src/lib/auth/access-scope.ts:22-28`). Every other role gets the membership list, which may be empty (`access-scope.ts:30-38`). This is the Slice 1 reviewer point, and it is satisfied.
+- **The capability check runs before the handler.** `with-admin-access.ts:24-30` (Slice 2).
+- **`requireCurrentAdmin()` reloads the user and recomputes scope.** `auth-service.ts:55-61` (Slice 2).
+- **Route transitions are enforced in the service layer.** `allowedTransitions` (`gateway-route-service.ts:27-32`) plus the policy guard (`gateway-route-service.ts:96-98`) (Slice 2).
+- **Rejection paths are logged.** Mostly true; see the exceptions under "Domain Model / GatewayRequestLog" (Slice 3).
+
+### Claims that did not hold
+- **"Counters and breaker state are consistent across requests"** (Decision: Persist rate-limit and breaker state). They are durable and shared, but not consistent under concurrency. Both are read-then-write with absolute values: `rate-limit-service.ts:33` → `52-61` and `circuit-breaker-service.ts:60` → `64-74`. A transaction at default isolation without `SELECT ... FOR UPDATE` or an atomic increment does not serialize two requests for the same subject. A JS model of the sliding-window math, run under `node --test`, shows two evaluations from the same snapshot both admitted at count 119 of 120, with both writing 120.
+- **Slice 3: "Verify the open, half-open, and close transitions in all three exported functions."** `circuit-breaker-service.ts` exports five functions: `assertCircuitAllowsRequest`, `recordCircuitSuccess`, `recordCircuitFailure`, `moveCircuitToHalfOpen`, `consumeHalfOpenProbe` (lines 17, 37, 51, 77, 89). The half-open move and probe consumption are called from the orchestrator (`gateway-execution-service.ts:230-234`, `258-261`), not from inside the breaker service. A reviewer who looks only inside the breaker file will miss the probe leak described in `docs/architecture/request-lifecycle.md`.
+- **Slice 4: "Verify `AppError` and `ZodError` are normalized into HTTP responses in `handle()`."** They are not. `route.ts:11` returns the promise without `await`, so the `catch` at lines 12-22 never sees a rejection. This is exactly the kind of thing that "looks right" in review: the try/catch is present and correctly shaped.
+- **Decision: Database-backed state, "Cache can stay in memory for the demo."** True, but the cache key omits the end-user header (`gateway-execution-service.ts:46-48`) and replays upstream headers verbatim. For routes with `END_USER` policies, per-user responses can be served to other users of the same client.
+
+### What a Slice 6 would have added
+Each item maps one-to-one to a gap above and is small enough for one PR:
+1. `return await` in `src/app/api/gateway/[routeKey]/route.ts:11`, plus a route-level test that asserts a JSON 401 for a missing key.
+2. An atomic counter update: either `UPDATE ... SET currentCount = currentCount + 1 WHERE ... AND currentCount < $max RETURNING`, or a `SELECT ... FOR UPDATE` on the counter row before computing.
+3. An atomic breaker transition: `UPDATE ... SET failureCount = failureCount + 1`, and a conditional `UPDATE ... WHERE state = 'OPEN' AND nextRetryAt <= now()` so that exactly one request wins the probe.
+4. A probe timeout (store `halfOpenSince`), or record an outcome on every exit after probe consumption.
+5. An adjacency check in the sliding window: treat the stored count as "previous" only if `counter.currentWindowStart` equals `currentWindowStart - windowMs`. Otherwise use 0.
+6. Strip `x-api-key`, `x-client-key`, `cookie`, and `host` before proxying.
